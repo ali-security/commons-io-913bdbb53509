@@ -1,0 +1,87 @@
+name: seal-build
+
+# Upstream commons-io 2.4 has no GitHub Actions CI; this workflow reproduces the
+# project's own Maven build (`mvn package`, which runs the surefire suite and
+# builds the main and -tests jars via commons-parent 25).
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Surefire -Dtest selector; empty runs the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      MAVEN_VERSION: 3.3.9
+    steps:
+      - uses: actions/checkout@v4
+
+      # Maven 3.3.9 needs Java 7+, and Maven Central needs TLS 1.2, so the build
+      # runs on JDK 8 and cross-compiles to the project's 1.6 source/target level.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+          cache: maven
+
+      - name: Cache Maven distribution
+        id: mvn-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/apache-maven-${{ env.MAVEN_VERSION }}
+          key: ${{ runner.os }}-apache-maven-${{ env.MAVEN_VERSION }}
+
+      - name: Install Maven ${{ env.MAVEN_VERSION }}
+        if: steps.mvn-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL "https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz" -o /tmp/maven.tgz
+          tar -xzf /tmp/maven.tgz -C ~
+
+      - name: Put Maven on PATH
+        run: |
+          echo "$HOME/apache-maven-${MAVEN_VERSION}/bin" >> "$GITHUB_PATH"
+
+      - name: Build and test
+        run: |
+          mvn -version
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            mvn -B package -Dtest='${{ inputs.test-filter }}' -DfailIfNoTests=false
+          else
+            mvn -B package
+          fi
+
+      - name: Test summary and skipped tests
+        if: always()
+        run: |
+          shopt -s nullglob
+          reports=(target/surefire-reports/TEST-*.xml)
+          if [ ${#reports[@]} -eq 0 ]; then echo "No surefire reports found"; exit 0; fi
+          python3 - "${reports[@]}" <<'EOF'
+          import sys, xml.etree.ElementTree as ET
+          tot = fail = err = skip = 0
+          skipped = []
+          for p in sys.argv[1:]:
+              r = ET.parse(p).getroot()
+              tot += int(r.get("tests", 0)); fail += int(r.get("failures", 0))
+              err += int(r.get("errors", 0)); skip += int(r.get("skipped", 0))
+              for tc in r.iter("testcase"):
+                  s = tc.find("skipped")
+                  if s is not None:
+                      reason = s.get("message") or (s.text or "").strip() or "@Ignore (no message)"
+                      skipped.append(f"{tc.get('classname')}.{tc.get('name')}: {reason}")
+          print(f"Surefire totals over {len(sys.argv)-1} test classes: tests={tot} passed={tot-fail-err-skip} failures={fail} errors={err} skipped={skip}")
+          for line in skipped:
+              print("SKIPPED " + line)
+          EOF
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: commons-io-jars
+          path: |
+            target/commons-io-2.4.jar
+            target/commons-io-2.4-tests.jar
+          if-no-files-found: error
